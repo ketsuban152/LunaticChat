@@ -50,6 +50,11 @@ features:
   japaneseConversion:
     # If enabled, enables the conversion function from Roman letters to hiragana.
     enabled: false
+    # Which kanji converter to use.
+    # "google" = the Google IME API (needs outbound HTTPS).
+    # "anthy"  = the bundled engine, served from a WebAssembly module inside the server
+    #            (no network; needs the dictionary file below).
+    engine: "google"
     cache:
       # Specifies the maximum number of entries to store in the Romanization conversion cache.
       maxEntries: 500
@@ -60,6 +65,19 @@ features:
     api:
       # Specify the timeout duration (in milliseconds) for API requests to the Romanization conversion service.
       timeout: 3000
+    # Settings for the "anthy" engine above. Ignored when the engine is "google".
+    anthy:
+      # Where to keep the anthy dictionary (~23 MB). It ships inside the plugin jar and is
+      # written here the first time the engine starts, so this normally needs no attention.
+      # Point it somewhere else to use a different dictionary; an existing file is never
+      # overwritten.
+      dictionary: "anthy.dic"
+      # Writable directory, relative to the data folder, for anthy's private dictionary and
+      # its history files.
+      workDirectory: "anthy-work"
+      # Convert a whole message in one call. anthy segments and reorders a sentence, so this is
+      # on by default; turning it off restores the word-by-word behaviour of the API engine.
+      sentenceLevel: true
   channelChat:
     # If enabled, channel-based chat functionality will be activated.
     enabled: false

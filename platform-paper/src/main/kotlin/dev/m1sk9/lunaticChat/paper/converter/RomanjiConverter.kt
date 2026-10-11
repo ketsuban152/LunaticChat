@@ -12,10 +12,18 @@ import java.util.logging.Logger
 
 class RomanjiConverter(
     private val cache: ConversionCache,
-    private val apiClient: GoogleIMEClient,
+    private val apiClient: KanjiConverter,
     private val logger: Logger,
     private val debug: DebugLogger = DebugLogger.Disabled,
     maxConcurrentRequests: Int = 4,
+    /**
+     * Convert the whole message in one call instead of word by word.
+     *
+     * anthy is a sentence engine - it segments and reorders - so a message has to reach it
+     * whole ("きょうはいいてんきですね" -> "今日はいい天気ですね"). The Google IME API is
+     * asked per word instead, which is what this defaults to.
+     */
+    private val sentenceLevel: Boolean = false,
 ) {
     // A long message would otherwise open one request per word at once. Google IME answering with
     // a rate limit lands in convertWord's catch and degrades silently to hiragana, so it is better
@@ -38,6 +46,10 @@ class RomanjiConverter(
         if (!isRomajiOnly(input)) {
             debug.log(DebugCategory.CONVERSION) { "Input contains non-romaji characters, skipping conversion: $input" }
             return null
+        }
+
+        if (sentenceLevel) {
+            return convertSentence(input)
         }
 
         val words = input.split(" ").filter { it.isNotEmpty() }
@@ -104,6 +116,50 @@ class RomanjiConverter(
         cache.put(word, converted)
         return converted
     }
+
+    /**
+     * Converts one message as a single unit.
+     *
+     * Step 1 folds the romaji to hiragana, dropping the spaces (they separate the input's
+     * words; Japanese does not keep them) and leaving tokens that are not valid romaji alone.
+     * Step 2 hands the whole line to [apiClient] once. The cache unit is the sentence here,
+     * unlike the word-wise path above.
+     */
+    private suspend fun convertSentence(input: String): String {
+        val hiragana = hiraganaOf(input)
+
+        cache.get(hiragana)?.let { cached ->
+            debug.log(DebugCategory.CONVERSION) { "Cache hit for sentence: $hiragana -> $cached" }
+            return cached
+        }
+
+        val converted =
+            try {
+                limiter.withPermit { apiClient.convert(hiragana) }
+            } catch (e: CancellationException) {
+                // The caller's timeout, not an engine failure: rethrow so the sentence is not
+                // pinned to its unconverted form in the cache.
+                throw e
+            } catch (e: ConversionTimeoutException) {
+                logger.warning("Timed out converting $hiragana, leaving it uncached: ${e.message}")
+                return hiragana
+            } catch (e: Exception) {
+                logger.warning("Failed to convert $hiragana: ${e.message}")
+                return hiragana
+            }
+
+        cache.put(hiragana, converted)
+        return converted
+    }
+
+    /** Romaji -> hiragana for a whole message, token by token; non-romaji tokens pass through. */
+    private fun hiraganaOf(input: String): String =
+        input
+            .split(" ")
+            .filter { it.isNotEmpty() }
+            .joinToString("") { token ->
+                if (KanaConverter.isValidRomaji(token)) KanaConverter.toHiragana(token) else token
+            }
 
     private fun isRomajiOnly(input: String): Boolean =
         input.all {

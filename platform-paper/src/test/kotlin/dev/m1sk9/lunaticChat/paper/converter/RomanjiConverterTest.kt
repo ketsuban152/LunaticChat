@@ -387,4 +387,106 @@ class RomanjiConverterTest {
             // message - not just one word - to its unconverted form for the life of the cache.
             verify(exactly = 0) { cache.put(any(), any()) }
         }
+
+    // ===== Sentence level: the mode the bundled anthy engine runs in =====
+    // anthy segments and reorders a sentence, so the whole message goes to it in one call with
+    // the spaces removed; the word-wise behaviour above is what the Google IME API path uses.
+
+    private class RecordingKanjiConverter(
+        private val answer: (String) -> String,
+    ) : KanjiConverter {
+        val seen = mutableListOf<String>()
+
+        override suspend fun convert(input: String): String {
+            seen += input
+            return answer(input)
+        }
+    }
+
+    private fun createSentenceConverter(
+        engine: KanjiConverter,
+        cache: ConversionCache = mockk(relaxed = true),
+    ): Pair<RomanjiConverter, ConversionCache> {
+        every { cache.get(any()) } returns null
+        val converter = RomanjiConverter(cache, engine, TestUtils.TestLogger(), sentenceLevel = true)
+        return converter to cache
+    }
+
+    @Test
+    fun `sentence level folds the message to hiragana and asks the engine once`() =
+        runBlocking {
+            val engine = RecordingKanjiConverter { "おはようありがとう" }
+            val (converter, _) = createSentenceConverter(engine)
+
+            val result = converter.convert("ohayou arigatou")
+
+            assertEquals("おはようありがとう", result)
+            assertEquals(listOf("おはようありがとう"), engine.seen, "one call, spaces dropped")
+        }
+
+    @Test
+    fun `sentence level caches the whole sentence`() =
+        runBlocking {
+            val engine = RecordingKanjiConverter { "おはようありがとう" }
+            val (converter, cache) = createSentenceConverter(engine)
+
+            converter.convert("ohayou arigatou")
+
+            verify(exactly = 1) { cache.put("おはようありがとう", "おはようありがとう") }
+        }
+
+    @Test
+    fun `sentence level reuses the cached sentence`() =
+        runBlocking {
+            val engine = RecordingKanjiConverter { "おはようありがとう" }
+            val cache = mockk<ConversionCache>(relaxed = true)
+            val converter = RomanjiConverter(cache, engine, TestUtils.TestLogger(), sentenceLevel = true)
+            // Registered after the converter is built: a generic stub added later would win.
+            every { cache.get("おはようありがとう") } returns "おはよう、ありがとう"
+
+            val result = converter.convert("ohayou arigatou")
+
+            assertEquals("おはよう、ありがとう", result)
+            assertEquals(emptyList(), engine.seen, "a cache hit must not reach the engine")
+        }
+
+    @Test
+    fun `sentence level sends hiragana when the engine fails`() =
+        runBlocking {
+            val engine =
+                object : KanjiConverter {
+                    override suspend fun convert(input: String): String = throw Exception("engine error")
+                }
+            val (converter, _) = createSentenceConverter(engine)
+
+            val result = converter.convert("ohayou arigatou")
+
+            assertEquals("おはようありがとう", result)
+        }
+
+    @Test
+    fun `sentence level leaves non-romaji tokens alone`() =
+        runBlocking {
+            val engine = RecordingKanjiConverter { it }
+            val (converter, _) = createSentenceConverter(engine)
+
+            // "server" keeps its 'v' and 'r' after the kana pass, which marks it as not-romaji
+            // (see the note at the top of this file), so it is passed through untouched.
+            converter.convert("ohayou server")
+
+            assertEquals(listOf("おはようserver"), engine.seen)
+        }
+
+    @Test
+    fun `word level is the default`() =
+        runBlocking {
+            val engine = RecordingKanjiConverter { "変換" }
+            val cache = mockk<ConversionCache>(relaxed = true)
+            every { cache.get(any()) } returns null
+            val converter = RomanjiConverter(cache, engine, TestUtils.TestLogger())
+
+            converter.convert("ohayou arigatou")
+
+            assertEquals(listOf("おはよう", "ありがとう"), engine.seen)
+        }
 }

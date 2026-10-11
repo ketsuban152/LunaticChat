@@ -15,8 +15,8 @@ import kotlin.time.Duration.Companion.seconds
 class GoogleIMEClient(
     private val timeout: Duration = 3.seconds,
     private val httpClient: HttpClient,
-) {
-    suspend fun convert(input: String): String =
+) : KanjiConverter {
+    override suspend fun convert(input: String): String =
         withContext(Dispatchers.IO) {
             // withTimeoutOrNull rather than withTimeout: the latter reports a timeout as a
             // CancellationException, which callers must rethrow rather than degrade. A slow request

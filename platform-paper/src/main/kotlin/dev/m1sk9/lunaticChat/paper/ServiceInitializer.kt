@@ -11,9 +11,13 @@ import dev.m1sk9.lunaticChat.paper.chat.handler.ChannelNotificationHandler
 import dev.m1sk9.lunaticChat.paper.chat.handler.DirectMessageHandler
 import dev.m1sk9.lunaticChat.paper.config.LunaticChatConfiguration
 import dev.m1sk9.lunaticChat.paper.config.MessageFormatHolder
+import dev.m1sk9.lunaticChat.paper.config.key.JapaneseConversionFeatureConfig
 import dev.m1sk9.lunaticChat.paper.converter.ConversionCache
 import dev.m1sk9.lunaticChat.paper.converter.GoogleIMEClient
+import dev.m1sk9.lunaticChat.paper.converter.KanjiConverter
 import dev.m1sk9.lunaticChat.paper.converter.RomanjiConverter
+import dev.m1sk9.lunaticChat.paper.converter.anthy.AnthyDictionary
+import dev.m1sk9.lunaticChat.paper.converter.anthy.AnthyWasmConverter
 import dev.m1sk9.lunaticChat.paper.i18n.LanguageManager
 import dev.m1sk9.lunaticChat.paper.settings.PlayerSettingsManager
 import dev.m1sk9.lunaticChat.paper.settings.YamlPlayerSettingsStorage
@@ -28,6 +32,7 @@ import org.bukkit.event.EventHandler
 import org.bukkit.event.Listener
 import org.bukkit.event.player.PlayerJoinEvent
 import org.bukkit.plugin.java.JavaPlugin
+import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.logging.Level
@@ -43,6 +48,20 @@ private data class ChannelComponents(
     val channelMessageHandler: ChannelMessageHandler,
     val channelNotificationHandler: ChannelNotificationHandler,
     val channelMessageLogger: ChannelMessageLogger?,
+)
+
+/**
+ * The Japanese conversion components, as they are built.
+ *
+ * @property converter The romaji converter the chat paths use
+ * @property cache The conversion cache, which saves itself on shutdown
+ * @property engine The anthy engine when it is the active converter, so shutdown can release
+ *   the WebAssembly instance and the memory it mapped
+ */
+private data class JapaneseConversionComponents(
+    val converter: RomanjiConverter,
+    val cache: ConversionCache,
+    val engine: AnthyWasmConverter?,
 )
 
 /**
@@ -107,7 +126,7 @@ class ServiceInitializer(
             } else {
                 null
             }
-        val romajiConverter = japaneseConversion?.first
+        val romajiConverter = japaneseConversion?.converter
 
         // 4. Initialize channel manager, membership manager, channel message handler, and notification handler
         val channelComponents =
@@ -153,7 +172,7 @@ class ServiceInitializer(
             playerSettingsManager = playerSettingsManager,
             directMessageHandler = directMessageHandler,
             romajiConverter = romajiConverter,
-            conversionCache = japaneseConversion?.second,
+            conversionCache = japaneseConversion?.cache,
             channelManager = channelComponents?.channelManager,
             channelMembershipManager = channelComponents?.channelMembershipManager,
             channelMessageLogger = channelComponents?.channelMessageLogger,
@@ -168,7 +187,8 @@ class ServiceInitializer(
             stoppables =
                 listOfNotNull(
                     playerSettingsManager,
-                    japaneseConversion?.second,
+                    japaneseConversion?.cache,
+                    japaneseConversion?.engine,
                     channelComponents?.channelManager,
                     channelComponents?.channelMessageLogger,
                     velocityManager,
@@ -199,25 +219,55 @@ class ServiceInitializer(
     /**
      * Initializes the Japanese conversion feature including:
      * - Conversion cache
-     * - Google IME API client
+     * - The kanji converter: the Google IME API client, or the bundled anthy engine
      * - Romanji converter
+     *
+     * The engine is chosen here rather than inside the converter so that a missing dictionary
+     * or a module that cannot start is reported at startup, when an administrator is still
+     * watching the log, instead of on the first message that needs it. If anthy cannot start,
+     * the API client takes over: conversion is a convenience, and losing it outright over a
+     * misconfigured file would be worse than keeping the network dependency.
      */
-    private fun initializeJapaneseConversion(): Pair<RomanjiConverter, ConversionCache> {
+    private fun initializeJapaneseConversion(): JapaneseConversionComponents {
+        val config = configuration.features.japaneseConversion
+
         // Initialize conversion cache
         val cache =
             ConversionCache(
-                store = fileStore(configuration.features.japaneseConversion.cache.filePath),
-                maxEntries = configuration.features.japaneseConversion.cache.maxEntries,
+                store = fileStore(config.cache.filePath),
+                maxEntries = config.cache.maxEntries,
                 logger = logger,
             )
         cache.loadFromDisk()
 
-        // Initialize Google IME API client
-        val apiClient =
-            GoogleIMEClient(
-                timeout = configuration.features.japaneseConversion.api.timeout.milliseconds,
-                httpClient = httpClient.value,
-            )
+        val engine = config.engine.trim().lowercase()
+        var anthy: AnthyWasmConverter? = null
+        val apiClient: KanjiConverter =
+            when (engine) {
+                "anthy" ->
+                    try {
+                        AnthyWasmConverter
+                            .open(
+                                // The dictionary ships in the jar and is written into the data
+                                // folder on first start; an administrator's own file is left alone.
+                                dictionary =
+                                    AnthyDictionary.ensurePresent(dataFolderPath(config.anthy.dictionary), logger),
+                                workDirectory = dataFolderPath(config.anthy.workDirectory),
+                                logger = logger,
+                                debug = debug,
+                            ).also { anthy = it }
+                    } catch (e: Exception) {
+                        logger.warning("Failed to start the anthy engine, using the Google IME API instead: $e")
+                        googleImeClient(config)
+                    }
+
+                "google" -> googleImeClient(config)
+
+                else -> {
+                    logger.warning("Unknown features.japaneseConversion.engine '$engine', using the Google IME API")
+                    googleImeClient(config)
+                }
+            }
 
         // Initialize Romanji converter
         val converter =
@@ -226,10 +276,28 @@ class ServiceInitializer(
                 apiClient = apiClient,
                 logger = logger,
                 debug = debug,
+                // anthy builds a sentence's reading into its kanji form, so it is only handed a
+                // whole message when the engine in use can actually do that.
+                sentenceLevel = anthy != null && config.anthy.sentenceLevel,
             )
 
-        logger.info("Japanese conversion feature enabled.")
-        return converter to cache
+        logger.info(
+            "Japanese conversion feature enabled (engine: ${if (anthy != null) "anthy" else "google"}" +
+                if (anthy != null && config.anthy.sentenceLevel) ", sentence-level)." else ").",
+        )
+        return JapaneseConversionComponents(converter, cache, anthy)
+    }
+
+    private fun googleImeClient(config: JapaneseConversionFeatureConfig) =
+        GoogleIMEClient(
+            timeout = config.api.timeout.milliseconds,
+            httpClient = httpClient.value,
+        )
+
+    /** [configured] resolved against the plugin data folder; absolute paths are left alone. */
+    private fun dataFolderPath(configured: String): Path {
+        val path = Path.of(configured)
+        return if (path.isAbsolute) path else plugin.dataFolder.toPath().resolve(path)
     }
 
     /**
